@@ -6,6 +6,8 @@ import { CippAutoComplete } from '../../../../components/CippComponents/CippAuto
 import { Layout as DashboardLayout } from '../../../../layouts/index'
 import { useSettings } from '../../../../hooks/use-settings'
 import { ApiGetCall, ApiPostCall } from '../../../../api/ApiCall'
+import { useQueryClient } from '@tanstack/react-query'
+import { useCraftJobEvents } from '../../../../hooks/use-craft-events'
 import { CippHead } from '../../../../components/CippComponents/CippHead'
 import { CippBecRunStatusCard } from '../../../../components/CippCards/CippBecRunStatusCard'
 import { CippBecTriageHeader } from '../../../../components/CippCards/CippBecTriageHeader'
@@ -14,7 +16,13 @@ import { CippBecTimelineEvaluator } from '../../../../components/CippComponents/
 import { CippBecRemediationHistory } from '../../../../components/CippComponents/CippBecRemediationHistory'
 import { CippApiResults } from '../../../../components/CippComponents/CippApiResults'
 import CippButtonCard from '../../../../components/CippCards/CippButtonCard'
-import { becGroupFlagged, BEC_GROUPS } from '../../../../utils/bec-objectives'
+import {
+  becGroupFlagged,
+  becWindowRequest,
+  BEC_GROUPS,
+  BEC_WINDOW_CUSTOM,
+} from '../../../../utils/bec-objectives'
+import { isMultiTenant } from '../../../../utils/tenant-selection'
 
 // The purpose-built case/remediation workspace. Data contract is unchanged: it polls execBECCheck
 // by GUID, shows the async run progress while it runs, and renders the completed results grouped by
@@ -40,10 +48,15 @@ const Page = () => {
   }, [caseIdParam])
 
   const userRequest = ApiGetCall({
-    url: '/api/ListUsers',
-    data: { UserId: userId, tenantFilter: tenant },
-    queryKey: `ListUsers-${userId}`,
-    waiting: ready,
+    url: '/api/ListGraphRequest',
+    data: {
+      Endpoint: 'users',
+      $filter: `id eq '${userId}'`,
+      $select: 'id,displayName,userPrincipalName',
+      tenantFilter: tenant,
+    },
+    queryKey: `BECCaseUser-${tenant}-${userId}`,
+    waiting: ready && !isMultiTenant(tenant),
   })
 
   const runsCall = ApiGetCall({
@@ -63,12 +76,30 @@ const Page = () => {
   const activeCaseId =
     selectedCaseId ?? startedCaseId ?? latestRun?.CaseId ?? null
 
+  // While the run works its progress row is pushed as it changes; the results only come from the API, so
+  // the end (or a resync after the stream dropped) is read once.
+  const queryClient = useQueryClient()
+  const caseConnected = useCraftJobEvents(
+    pollActive ? activeCaseId : null,
+    (frame) => {
+      const row = frame.data
+      if (!row || ['succeeded', 'failed'].includes(row.Status)) {
+        becPollingCall.refetch()
+        return
+      }
+      queryClient.setQueryData(
+        [`execBECCheck-polling-${activeCaseId}`],
+        (old) => (old?.Waiting ? { ...old, Progress: row } : old)
+      )
+    }
+  )
   const becPollingCall = ApiGetCall({
     url: `/api/execBECCheck`,
     data: { GUID: activeCaseId, tenantFilter: tenant },
     queryKey: `execBECCheck-polling-${activeCaseId}`,
     waiting: !!activeCaseId,
-    refetchInterval: pollActive ? 5000 : false,
+    // Still read now and then while connected, in case the end frame is missed.
+    refetchInterval: pollActive ? (caseConnected ? 300000 : 5000) : false,
     staleTime: 0,
   })
 
@@ -108,14 +139,24 @@ const Page = () => {
   const startRunCall = ApiPostCall({
     relatedQueryKeys: [`ListBECReports-${tenant}-${userId}`],
   })
-  const startRun = () => {
+  // How far back the next run looks ({ value, start, end }, see CippBecWindowSelect); picked on the
+  // card before starting.
+  const [nextWindow, setNextWindow] = useState({ value: '' })
+  const startRun = (
+    windowFields = becWindowRequest(
+      nextWindow.value,
+      nextWindow.start,
+      nextWindow.end
+    )
+  ) => {
     startRunCall.mutate(
       {
         url: '/api/execBECCheck',
         data: {
           tenantFilter: tenant,
           userid: userId,
-          userName: userRequest.data?.[0]?.userPrincipalName,
+          userName: userRequest.data?.Results?.[0]?.userPrincipalName,
+          ...(windowFields ?? {}),
         },
       },
       {
@@ -134,13 +175,37 @@ const Page = () => {
   useEffect(() => {
     if (
       router.query.start === 'true' &&
-      userRequest.data?.[0]?.userPrincipalName &&
+      userRequest.data?.Results?.[0]?.userPrincipalName &&
       !autoStartedRef.current &&
       !startRunCall.isPending
     ) {
       autoStartedRef.current = true
-      startRun()
-      const { start, ...rest } = router.query
+      // the hub's drawer passes the window it was given (the request fields) along with the user
+      const {
+        start,
+        windowDays,
+        windowHours,
+        windowStart,
+        windowEnd,
+        ...rest
+      } = router.query
+      const toSeconds = (iso) =>
+        iso ? Math.floor(new Date(iso).getTime() / 1000) || null : null
+      setNextWindow(
+        windowStart
+          ? {
+              value: BEC_WINDOW_CUSTOM,
+              start: toSeconds(windowStart),
+              end: toSeconds(windowEnd),
+            }
+          : { value: windowHours ? `${windowHours}h` : windowDays || '' }
+      )
+      startRun({
+        ...(windowDays ? { windowDays: Number(windowDays) } : {}),
+        ...(windowHours ? { windowHours: Number(windowHours) } : {}),
+        ...(windowStart ? { windowStart } : {}),
+        ...(windowEnd ? { windowEnd } : {}),
+      })
       router.replace({ pathname: router.pathname, query: rest }, undefined, {
         shallow: true,
       })
@@ -214,7 +279,7 @@ const Page = () => {
     )
   }, [becData])
 
-  const userData = userRequest.data?.[0]
+  const userData = userRequest.data?.Results?.[0]
 
   // The case switcher, shown only when the user has more than one run. Lives in the triage header's
   // title spot; each option carries the date, level and the case id so it is unambiguous.
@@ -256,10 +321,8 @@ const Page = () => {
         <Stack
           direction="row"
           spacing={1}
-          alignItems="center"
-          justifyContent="space-between"
-          flexWrap="wrap"
           useFlexGap
+          sx={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}
         >
           <Link
             component={NextLink}
@@ -282,10 +345,13 @@ const Page = () => {
             becData={becData}
             tenantFilter={tenant}
             caseId={becData?.CaseId || activeCaseId}
-            onStartNew={startRun}
+            onStartNew={() => startRun()}
             startPending={startRunCall.isPending}
+            runWindow={nextWindow}
+            onRunWindowChange={setNextWindow}
             onJumpToGroup={jumpToGroup}
             caseSelector={caseSelector}
+            relatedQueryKeys={[`ListBECReports-${tenant}-${userId}`]}
           />
         ) : (
           <CippBecRunStatusCard
@@ -296,9 +362,10 @@ const Page = () => {
             caseId={activeCaseId}
             poll={poll}
             becData={becData}
-            onStart={startRun}
+            onStart={() => startRun()}
             startPending={startRunCall.isPending}
-            windowDays={windowDays}
+            runWindow={nextWindow}
+            onRunWindowChange={setNextWindow}
           />
         )}
         <CippApiResults apiObject={startRunCall} errorsOnly={true} />
@@ -325,7 +392,19 @@ const Page = () => {
           />
         )}
 
-        {becData && <CippBecRemediationHistory becData={becData} />}
+        {becData && (
+          <CippBecRemediationHistory
+            becData={becData}
+            tenantFilter={tenant}
+            userPrincipalName={userData?.userPrincipalName}
+            relatedQueryKeys={[`ListBECReports-${tenant}-${userId}`]}
+          />
+        )}
+        {runState === 'waiting' && (
+          <CippBecRemediationHistory
+            becData={{ Run: { Containment: poll?.Containment } }}
+          />
+        )}
 
         {becData && (
           <CippButtonCard
@@ -350,6 +429,6 @@ const Page = () => {
   )
 }
 
-Page.getLayout = (page) => <DashboardLayout>{page}</DashboardLayout>
+Page.getLayout = (page) => <DashboardLayout usesTenant={false}>{page}</DashboardLayout>
 
 export default Page

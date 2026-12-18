@@ -6,9 +6,15 @@ import { usePermissions } from '../../hooks/use-permissions'
 import { Tooltip, Box, Divider, Typography, Alert, Skeleton, Link, IconButton } from '@mui/material'
 import CippFormComponent from './CippFormComponent'
 import { MfaVerifyForm } from './CippMfaVerifyForm'
+import { CippSharedMailboxLicenseAlert } from './CippSharedMailboxLicenseAlert'
+import { CippOneDriveCopyLibraryPicker } from './CippOneDriveCopyLibraryPicker'
+import { oneDriveShortcutLocation } from '../../utils/onedrive-copy-fields'
 import { CippFormCondition } from './CippFormCondition'
 import { useWatch } from 'react-hook-form'
 import { ApiGetCall } from '../../api/ApiCall'
+import { isMultiTenant, tenantScope } from '../../utils/tenant-selection'
+import { BEC_WINDOW_FIELDS, becInvestigateRequest } from '../../utils/bec-objectives'
+import { getRowTenant } from '../../utils/resolve-row-templates'
 
 // Separate component for Manage Licenses form to avoid hook issues
 const ManageLicensesForm = ({ formControl, tenant }) => {
@@ -169,14 +175,14 @@ const ManageLicensesForm = ({ formControl, tenant }) => {
 export const TemporaryAccessPassForm = ({ formControl, row }) => {
   const tenantFilter = useSettings().currentTenant
   const rowData = Array.isArray(row) ? row[0] : row
-  const tenant = tenantFilter === 'AllTenants' && rowData?.Tenant ? rowData.Tenant : tenantFilter
+  const tenant = isMultiTenant(tenantFilter) && rowData?.Tenant ? rowData.Tenant : tenantFilter
 
   const tapPolicy = ApiGetCall({
     url: '/api/ListGraphRequest',
     data: {
       Endpoint:
         'policies/authenticationMethodsPolicy/authenticationMethodConfigurations/TemporaryAccessPass',
-      tenantFilter: tenant,
+      ...tenantScope(tenant),
     },
     queryKey: `TAPPolicy-${tenant}`,
   })
@@ -298,7 +304,7 @@ export const TemporaryAccessPassForm = ({ formControl, row }) => {
 export const OutOfOfficeForm = ({ formControl, row }) => {
   const tenantFilter = useSettings().currentTenant
   const rowData = Array.isArray(row) ? row[0] : row
-  const tenant = tenantFilter === 'AllTenants' && rowData?.Tenant ? rowData.Tenant : tenantFilter
+  const tenant = isMultiTenant(tenantFilter) && rowData?.Tenant ? rowData.Tenant : tenantFilter
   // Only prefill for a single selected user; with multiple users there is no single current value
   const singleUserUpn =
     (!Array.isArray(row) || row.length === 1) && rowData?.userPrincipalName
@@ -307,7 +313,7 @@ export const OutOfOfficeForm = ({ formControl, row }) => {
 
   const currentOoO = ApiGetCall({
     url: '/api/ListOoO',
-    data: { UserId: singleUserUpn, tenantFilter: tenant },
+    data: { UserId: singleUserUpn, ...tenantScope(tenant) },
     queryKey: `ListOoO-${singleUserUpn}-${tenant}`,
     waiting: !!singleUserUpn,
   })
@@ -540,6 +546,7 @@ export const useCippUserActions = () => {
 
   const { checkPermissions } = usePermissions()
   const canWriteUser = checkPermissions(['Identity.User.ReadWrite'])
+  const canWriteDirectory = checkPermissions(['Tenant.Directory.ReadWrite'])
   const canWriteMailbox = checkPermissions(['Exchange.Mailbox.ReadWrite'])
   const canWriteGroup = checkPermissions(['Identity.Group.ReadWrite'])
 
@@ -560,6 +567,24 @@ export const useCippUserActions = () => {
       pinned: true,
       icon: <CippIcons.Edit />,
       color: 'success',
+      target: '_self',
+      condition: () => canWriteUser,
+    },
+    {
+      label: 'Exchange Settings',
+      link: '/identity/administration/users/user/exchange?userId=[id]',
+      pinned: true,
+      icon: <CippIcons.Mail />,
+      color: 'success',
+      target: '_self',
+    },
+    {
+      label: 'Offboard User',
+      link: '/identity/administration/offboarding-wizard?tenantFilter=[Tenant]&users=[userPrincipalName]',
+      pinned: true,
+      multiPost: false,
+      icon: <CippIcons.PersonOff />,
+      color: 'warning',
       target: '_self',
       condition: () => canWriteUser,
     },
@@ -600,7 +625,7 @@ export const useCippUserActions = () => {
           })) || []
         const primDomain = user.userPrincipalName?.split('@')[1] || ''
         return {
-          tenantFilter: tenant,
+          ...tenantScope(tenant),
           templateName: formData.templateName,
           defaultForTenant: formData.defaultForTenant || false,
           sourceUserId: user.id,
@@ -625,25 +650,18 @@ export const useCippUserActions = () => {
       condition: () => canWriteUser,
     },
     {
-      //tested
-      label: 'Research Compromised Account',
-      type: 'GET',
-      icon: <CippIcons.MagnifyingGlassIcon />,
-      link: '/identity/administration/bec/case?userId=[id]',
-      confirmText:
-        'Are you sure you want to research if [userPrincipalName] is a compromised account?',
-      multiPost: false,
-    },
-    {
       // Queues one BEC run per selected user (bulk-capable); results land on
       // the BEC Reports page
-      label: 'Run BEC investigation',
+      label: 'BEC Remediation',
       type: 'POST',
       url: '/api/ExecBECBulkCheck',
       icon: <CippIcons.MagnifyingGlassIcon />,
       data: { UserIds: 'id' },
       multiPost: true,
       bulkFilterEligible: true,
+      fields: BEC_WINDOW_FIELDS,
+      customDataformatter: (row, _action, formData) =>
+        becInvestigateRequest(row, 'id', getRowTenant(row, tenant), formData),
       confirmText:
         'Queue a Business Email Compromise investigation for the selected users? Each run is kept; see the Business Email Compromise page under Identity.',
       condition: (row) => row.userType !== 'Guest',
@@ -652,7 +670,7 @@ export const useCippUserActions = () => {
       //tested
       label: 'Create Temporary Access Pass',
       type: 'POST',
-      icon: <CippIcons.Password />,
+      icon: <CippIcons.Key />,
       url: '/api/ExecCreateTAP',
       data: { ID: 'userPrincipalName' },
       children: ({ formHook, row }) => <TemporaryAccessPassForm formControl={formHook} row={row} />,
@@ -688,7 +706,7 @@ export const useCippUserActions = () => {
       //tested
       label: 'Set Per-User MFA',
       type: 'POST',
-      icon: <CippIcons.LockPerson />,
+      icon: <CippIcons.Fingerprint />,
       url: '/api/ExecPerUserMFA',
       data: { userId: 'id', userPrincipalName: 'userPrincipalName' },
       fields: [
@@ -714,7 +732,7 @@ export const useCippUserActions = () => {
       //tested
       label: 'Convert Mailbox',
       type: 'POST',
-      icon: <CippIcons.Email />,
+      icon: <CippIcons.SwapHoriz />,
       url: '/api/ExecConvertMailbox',
       data: { ID: 'userPrincipalName' },
       fields: [
@@ -730,6 +748,7 @@ export const useCippUserActions = () => {
           ],
           validators: { required: 'Please select a mailbox type' },
         },
+        { name: 'sharedMailboxLicenseWarning', component: CippSharedMailboxLicenseAlert },
       ],
       confirmText: 'Pick the type of mailbox you want to convert [userPrincipalName] to:',
       multiPost: false,
@@ -802,7 +821,7 @@ export const useCippUserActions = () => {
 
         return selectedGroups.map((group) => ({
           addMember: addMember,
-          tenantFilter: tenant,
+          ...tenantScope(tenant),
           groupId: group,
         }))
       },
@@ -843,7 +862,7 @@ export const useCippUserActions = () => {
       label: 'Manage Licenses',
       type: 'POST',
       url: '/api/ExecBulkLicense',
-      icon: <CippIcons.CloudDone />,
+      icon: <CippIcons.CardMembership />,
       data: { userIds: 'id' },
       multiPost: true,
       allowResubmit: true,
@@ -925,21 +944,7 @@ export const useCippUserActions = () => {
         destination: { label: 'Shortcuts folder (Microsoft UI)', value: 'shortcuts' },
       },
       fields: [
-        {
-          type: 'autoComplete',
-          name: 'siteUrl',
-          label: 'Select a Site',
-          multiple: false,
-          creatable: true,
-          validators: { required: 'Please select or enter a SharePoint site URL' },
-          api: {
-            url: '/api/ListSites',
-            data: { type: 'SharePointSiteUsage', URLOnly: true },
-            labelField: 'webUrl',
-            valueField: 'webUrl',
-            queryKey: `sharepointSites-${tenant}`,
-          },
-        },
+        { name: 'location', component: CippOneDriveCopyLibraryPicker, ...oneDriveShortcutLocation },
         {
           type: 'autoComplete',
           name: 'destination',
@@ -952,16 +957,34 @@ export const useCippUserActions = () => {
           ],
           validators: { required: 'Please select a shortcut location' },
         },
+        {
+          type: 'textField',
+          name: 'shortcutName',
+          label: 'Shortcut name (optional)',
+          helperText: 'Leave blank to keep the library or site name.',
+          validators: {
+            validate: (value) => {
+              if (!value) return true
+              if (/["*:<>?/\\|]/.test(value)) return 'Cannot contain any of: " * : < > ? / \\ |'
+              if (value !== value.trim()) return 'Cannot start or end with a space'
+              if (value.endsWith('.')) return 'Cannot end with a period'
+              if (value.length > 255) return 'Cannot be longer than 255 characters'
+              return true
+            },
+          },
+        },
       ],
       confirmText: 'Select a SharePoint site and where to create the OneDrive shortcut:',
-      multiPost: false,
+      // One request for all selected users: the backend attempts every user and reports each
+      // failure in place, so a bulk rollout does not stop at the first user that already has it.
+      multiPost: true,
       allowResubmit: true,
       condition: () => canWriteUser,
     },
     {
       label: 'Migrate OneDrive Shortcuts',
       type: 'POST',
-      icon: <CippIcons.Shortcut />,
+      icon: <CippIcons.FolderOpen />,
       url: '/api/ExecMigrateOneDriveShortCuts',
       data: {
         username: 'userPrincipalName',
@@ -1177,7 +1200,7 @@ export const useCippUserActions = () => {
     {
       label: 'Reprocess License Assignments',
       type: 'POST',
-      icon: <CippIcons.CloudDone />,
+      icon: <CippIcons.Autorenew />,
       url: '/api/ExecReprocessUserLicenses',
       data: { ID: 'id', userPrincipalName: 'userPrincipalName' },
       confirmText:
@@ -1194,6 +1217,17 @@ export const useCippUserActions = () => {
       confirmText: 'Are you sure you want to revoke all sessions for [userPrincipalName]?',
       multiPost: false,
       condition: () => canWriteUser,
+    },
+    {
+      label: 'Enable Hard Deletion Protection (Preview)',
+      type: 'POST',
+      icon: <CippIcons.Shield />,
+      url: '/api/ExecHardDeleteProtection',
+      data: { ID: 'id', Type: '!users', displayName: 'userPrincipalName' },
+      confirmText:
+        'Enable hard deletion protection for [userPrincipalName]? Once soft deleted, the user cannot be permanently deleted for seven days. This protection cannot be removed after it is enabled.',
+      multiPost: false,
+      condition: (row) => canWriteDirectory && row?.isHardDeleteProtectionEnabled !== true,
     },
     {
       label: 'Delete User',
@@ -1229,6 +1263,13 @@ export const useCippUserActions = () => {
       },
       condition: () => canWriteUser,
     },
+    {
+      label: 'Re-onboard user',
+      link: '/identity/administration/onboarding-wizard?users=[userPrincipalName]',
+      icon: <CippIcons.PersonAdd />,
+      multiPost: false,
+      condition: () => canWriteUser,
+    },
   ]
 }
 
@@ -1240,3 +1281,9 @@ export const CippUserActions = () => {
 }
 
 export default CippUserActions
+
+export const actionSearch = {
+  page: '/identity/administration/users/user',
+  idParam: 'userId',
+  useActions: useCippUserActions,
+}

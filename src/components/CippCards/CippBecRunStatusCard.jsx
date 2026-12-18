@@ -13,6 +13,9 @@ import { CippIcons } from '../../utils/icon-registry'
 import ReactTimeAgo from 'react-time-ago'
 import CippButtonCard from './CippButtonCard'
 import { CippJobProgress } from '../CippComponents/CippJobProgress'
+import { CippBecContainmentDrawer } from '../CippComponents/CippBecContainmentDrawer'
+import { CippBecWindowSelect } from '../CippComponents/CippBecWindowSelect'
+import { becWindowRequest } from '../../utils/bec-objectives'
 
 const toDate = (value) => {
   if (!value) return null
@@ -28,17 +31,21 @@ const toDate = (value) => {
  *  - waiting:   a run is queued (no worker has picked it up) or running (live steps from the
  *               async-deployment job, the same progress rows the SharePoint deploy uses)
  *  - error:     the run failed; the failed phase is shown
- * The header carries only the title and the state chips; the button lives in the footer so a
- * long UPN never fights it for space.
+ * The header carries only the title and the state chips; the buttons live in the footer so a
+ * long UPN never fights them for space. Containment can run while the investigation does and is
+ * recorded on the case.
  */
 export const CippBecRunStatusCard = ({
   userPrincipalName,
+  userId,
+  tenantFilter,
   state,
   caseId,
   poll,
   onStart,
   startPending = false,
-  windowDays = 7,
+  runWindow,
+  onRunWindowChange,
 }) => {
   const progress = poll?.Progress
   const steps = Array.isArray(progress?.Steps) ? progress.Steps : []
@@ -50,6 +57,11 @@ export const CippBecRunStatusCard = ({
   const requestedAt = toDate(poll?.RequestedAt)
   const startedAt = toDate(poll?.StartedAt)
   const busy = state === 'waiting' || state === 'loading' || startPending
+  // a custom range cannot start until it has a start
+  const windowReady =
+    !onRunWindowChange ||
+    becWindowRequest(runWindow?.value, runWindow?.start, runWindow?.end) !==
+      null
 
   let statusChip = null
   if (state === 'loading') {
@@ -77,20 +89,49 @@ export const CippBecRunStatusCard = ({
     statusChip = <Chip size="small" color="error" label="Failed" />
   }
 
-  const startButton = (
-    <Button
-      variant="contained"
-      size="small"
-      onClick={() => onStart()}
+  // The window is picked before the run starts; it is read-only once the run is queued.
+  const buttons = (
+    <>
+      <Button
+        variant="contained"
+        onClick={() => onStart()}
+        disabled={busy || !windowReady}
+        startIcon={
+          <SvgIcon fontSize="small">
+            <CippIcons.TravelExplore />
+          </SvgIcon>
+        }
+      >
+        {state === 'error' ? 'Run a new investigation' : 'Run investigation'}
+      </Button>
+      {state === 'waiting' && caseId && (
+        <CippBecContainmentDrawer
+          userPrincipalName={userPrincipalName}
+          userId={userId}
+          tenantFilter={tenantFilter}
+          caseId={caseId}
+          buttonText="Contain user"
+        />
+      )}
+    </>
+  )
+  const cardButtons = onRunWindowChange ? (
+    <CippBecWindowSelect
+      value={runWindow}
+      onChange={onRunWindowChange}
       disabled={busy}
-      startIcon={
-        <SvgIcon fontSize="small">
-          <CippIcons.TravelExplore />
-        </SvgIcon>
-      }
     >
-      {state === 'error' ? 'Run a new investigation' : 'Run investigation'}
-    </Button>
+      {buttons}
+    </CippBecWindowSelect>
+  ) : (
+    <Stack
+      direction="row"
+      spacing={1}
+      useFlexGap
+      sx={{ alignItems: 'center', flexWrap: 'wrap' }}
+    >
+      {buttons}
+    </Stack>
   )
 
   return (
@@ -110,9 +151,8 @@ export const CippBecRunStatusCard = ({
           <Stack
             direction="row"
             spacing={1}
-            alignItems="center"
-            flexWrap="wrap"
             useFlexGap
+            sx={{ alignItems: 'center', flexWrap: 'wrap' }}
           >
             {statusChip}
             {caseId && (
@@ -121,11 +161,11 @@ export const CippBecRunStatusCard = ({
           </Stack>
         </Stack>
       }
-      CardButton={startButton}
+      CardButton={cardButtons}
       isFetching={false}
     >
       {state === 'loading' && (
-        <Stack direction="row" spacing={1} alignItems="center">
+        <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
           <CircularProgress size={16} />
           <Typography variant="body2">
             Loading the user&apos;s runs...
@@ -141,9 +181,9 @@ export const CippBecRunStatusCard = ({
             return to, report on and export evidence from.
           </Typography>
           <Typography variant="body2" color="text.secondary">
-            The investigation reads the last {windowDays} days of audit records,
-            sign-ins, permissions, rules, consents, devices and trace headers
-            across 21 checks. It collects metadata only - never message content
+            The investigation reads the last 7 days (30 for tenants with Entra
+            ID P1 or P2) of audit records, sign-ins, permissions, rules,
+            consents, devices and trace headers across 21 checks. It collects metadata only - never message content
             - and usually takes a few minutes.
           </Typography>
         </Stack>
